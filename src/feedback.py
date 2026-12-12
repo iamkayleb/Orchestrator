@@ -1312,16 +1312,68 @@ COMPLETION_RETRY_FIELDS = {
 }
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """A Brain connection that CLOSES when its `with` block ends, not only commits.
+
+    sqlite3's own statement cache is an lru_cache wrapping the connection, so every connection sits
+    in a reference cycle and an unclosed one keeps its file handle until a full GC pass. 222 call
+    sites write `with _conn() as c:`, which in plain sqlite3 only commits. A loop of them exhausts
+    the launchd tick's 256 open-file limit: ledger_reconcile from 2026-10-24 (fixed at that one
+    site with closing()), and the durability sweep, which opened one per pending row and died with
+    "Too many open files" on every run from 2026-12-10 to 2026-12-12 (135 open Brain handles 2.5
+    minutes into a run). Closing a second time, as `with closing(_conn()) as c, c:` does, is a no-op.
+    """
+
+    def __exit__(self, *exc):  # type: ignore[no-untyped-def]
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
+# Brain files whose schema this process has already ensured, by (path, device, inode). The schema
+# step is DDL plus migrations, a WRITE, and it still runs on every open (the migrations re-read rows
+# written since). But on a file this process has already ensured, a write lock held elsewhere no
+# longer fails the open: the step waits SCHEMA_RETRY_BUSY_MS, rolls back and the connection is used
+# as it is. Before, every read waited for the write lock, and the durability sweep's per-row read
+# died on "database is locked" (2026-12-10). A file's FIRST open still raises: its schema is unknown.
+_SCHEMA_ENSURED: set[tuple[str, int, int]] = set()
+SCHEMA_RETRY_BUSY_MS = 200
+
+
+def _schema_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(Path(path).resolve()), st.st_dev, st.st_ino)
+
+
 def _conn(*, timeout: float = 5.0) -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(DB_PATH), timeout=timeout)
+    c = sqlite3.connect(str(DB_PATH), timeout=timeout, factory=_ClosingConnection)
     try:
-        c.executescript(SCHEMA)
-        _migrate_schema(c)
-        # Additive v2 profile tables live in the same durable Brain.  Import lazily
-        # to keep execution_profiles independent from this connection factory.
-        execution_profiles.ensure_schema(c)
-        c.commit()
+        key = _schema_key(DB_PATH)
+        ensured = key is not None and key in _SCHEMA_ENSURED
+        if ensured:
+            c.execute(f"PRAGMA busy_timeout={SCHEMA_RETRY_BUSY_MS}")
+        try:
+            c.executescript(SCHEMA)
+            _migrate_schema(c)
+            # Additive v2 profile tables live in the same durable Brain.  Import lazily
+            # to keep execution_profiles independent from this connection factory.
+            execution_profiles.ensure_schema(c)
+            c.commit()
+        except sqlite3.OperationalError as exc:
+            if not ensured or "locked" not in str(exc):
+                raise
+            c.rollback()  # the schema was ensured earlier in this process; read as it is
+        finally:
+            if ensured:
+                c.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        key = _schema_key(DB_PATH)
+        if key is not None:
+            _SCHEMA_ENSURED.add(key)
     except BaseException:
         c.close()
         raise
