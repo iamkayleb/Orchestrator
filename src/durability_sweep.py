@@ -1382,6 +1382,33 @@ def _merged_ci_green(repo: str, sha: str, gh) -> bool:
         return False
 
 
+def _main_tip(repo: str, target: str, sha: str, spec: dict, failed_checks, gh) -> dict:
+    """runtime_ac_gate.main_tip_check on the default branch's current tip, with the tip it read.
+
+    Never raises: an unread tip is `unknown`, and `unknown` reopens as before (the check only ever
+    removes a reopen, never adds one)."""
+    import runtime_ac_gate
+
+    if not failed_checks:
+        return {
+            "verdict": "unknown",
+            "reason": "only command checks can be rerun on the tip",
+        }
+    head, error = gh(["gh", "api", f"repos/{repo}/commits/HEAD"])
+    tip = head.get("sha") if isinstance(head, dict) else None
+    if error or not isinstance(tip, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", tip):
+        return {
+            "verdict": "unknown",
+            "reason": f"main's tip unavailable: {error or 'no sha'}"[:200],
+        }
+    try:
+        with provision.temporary_exact_head_worktree(target, tip) as worktree:
+            check = runtime_ac_gate.main_tip_check(spec, worktree, failed_checks)
+    except Exception as exc:  # noqa: BLE001
+        check = {"verdict": "unknown", "reason": f"tool_error: {type(exc).__name__}"}
+    return {**check, "sha": tip}
+
+
 def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
     """Recheck known merged deliveries, including those already judged durable.
 
@@ -1474,6 +1501,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     except (ValueError, TypeError, AttributeError):
                         pass  # Invalid/rejected rows are not execution or delivery receipts.
                 if result:
+                    if result.get("pr") and result["pr"].lower() != target.lower():
+                        raise RuntimeError("post-merge receipt belongs to a different PR")
                     # A database receipt is not proof that its artifact is still intact.
                     # Check before both the completion shortcut and partial-delivery retries.
                     transcript = root / f"post-merge-{identity}.txt"
@@ -1500,6 +1529,7 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         payload={"runtime_ac_post_merge": result},
                     )
 
+                resuming = result is not None
                 if result is None:
                     if summary["rechecked"] >= budget:
                         continue  # bound disposable executions per sweep, as ingest does
@@ -1528,9 +1558,12 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                         # The failing nodes a later recheck compares against, so the same nodes
                         # never reopen one issue twice (`ci_disagrees`, repeat_failure).
                         "failing_nodes": observation.get("failing_nodes"),
+                        "failed_checks": observation.get("failed_checks"),
+                        "check_evidence": observation.get("check_evidence"),
                         "ci_disagrees": observation.get("ci_disagrees"),
                         "interpreter": observation.get("interpreter"),
                         "issue": issue,
+                        "pr": target,
                         "merge_sha": sha,
                         "reopened": False,
                         "commented": False,
@@ -1549,9 +1582,22 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                     finally:
                         os.close(directory)
                     result["transcript_path"] = str(transcript)
-                    result["transcript_hash"] = hashlib.sha256(transcript.read_bytes()).hexdigest()
+                    raw = transcript.read_bytes()
+                    result["transcript_hash"] = hashlib.sha256(raw).hexdigest()
                     persist()
                     summary["rechecked"] += 1
+                # ORCH-ANCHOR: post-merge-main-tip
+                # A pending reopen may resume after main has advanced (PAEM#2570).
+                if result["result"] == "FAIL" and not result["reopened"]:
+                    result["pr"] = target  # the live PR read bound this receipt's merge SHA
+                    failed_checks = result.get("failed_checks")
+                    if resuming or not failed_checks:
+                        failed_checks = (
+                            runtime_ac_gate.failed_checks_from_transcript(raw) or failed_checks
+                        )
+                        result["failed_checks"] = failed_checks
+                    result["main_tip"] = _main_tip(repo, target, sha, spec, failed_checks, gh)
+                    persist()
                 # FAIL is evidence about the delivery and is always commented. UNRUNNABLE is
                 # commented when its cause is in the SPEC or the delivery (`manual_only`,
                 # `hollow_break`, `tests_skipped`, or no recorded reason), which the fleet can act on. A runner
@@ -1598,6 +1644,13 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 )
                             else:
                                 body = marker
+                                tip = result.get("main_tip") or {}
+                                if tip.get("verdict") == "superseded":
+                                    body += (
+                                        " (superseded: the failing checks pass on main's tip "
+                                        + str(tip.get("sha") or "")[:12]
+                                        + ", so this does not reopen the issue)"
+                                    )
                                 if result.get("reason") == "ci_disagrees":
                                     body += (
                                         " (ci_disagrees, "
@@ -1623,7 +1676,8 @@ def _post_merge_rechecks(*, dry_run: bool, gh, now: int, spec_dir=None) -> dict:
                                 raise RuntimeError(error)
                         result["commented"] = True
                         persist()
-                    if result["result"] == "FAIL" and reopen["allowed"]:
+                    superseded = (result.get("main_tip") or {}).get("verdict") == "superseded"
+                    if result["result"] == "FAIL" and reopen["allowed"] and not superseded:
                         if not result.get("reopened"):
                             issue_state, error = gh(
                                 ["gh", "api", f"repos/{repo}/issues/{issue_number}"]
