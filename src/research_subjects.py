@@ -1259,8 +1259,9 @@ def judge_research_durability(
     completion event under its own producer, which the export ranks above the `pending` one.
 
     Re-judged every sweep until the horizon, so a fix that breaks after a durable verdict turns it
-    into a failure, and an arm that returns to waiting has its verdict retracted to `pending`; past
-    the horizon a judged arm is frozen and costs no GitHub read.
+    into a failure, a bound finding reopened or closed as not planned invalidates a prior durable
+    verdict, and an arm that returns to waiting has its verdict retracted to `pending`; past the
+    horizon a judged arm is frozen and costs no GitHub read.
 
     Transactions: without `conn` the judge owns its connection and commits only when writing (a
     read-only run never commits). With `conn` every write goes to that store and the CALLER commits.
@@ -1359,55 +1360,70 @@ def judge_research_durability(
             statuses: list[str] = []
             for issue in filed:
                 run = bound.get(issue)
+                bound_status = _delivery_status(db, run) if run is not None else None
+                if bound_status is not None and bound_status in FINDING_REGRESSED:
+                    statuses.append(bound_status)
+                    continue
+                # Re-check issue fate on every sweep until the horizon (past the horizon a judged
+                # arm is already frozen above). A bound issue reopened or closed as not planned
+                # must invalidate a prior durable verdict rather than reusing the original PR's
+                # label.
+                fate = reader(issue)
+                if fate is None:
+                    report["unanswered"] += 1
+                    statuses.append("pending")
+                    continue
+                kind = fate.get("fate")
+                if kind == "open":
+                    statuses.append("pending")
+                    continue
+                if kind == "not_planned":
+                    statuses.append(FINDING_NOT_UPHELD)
+                    continue
+                if bound_status is not None:
+                    if kind not in {"closed_by_merged_pr", "closed_without_merged_pr"} and not (
+                        kind == "unanswered" and fate.get("truncated")
+                    ):
+                        statuses.append("pending")
+                        continue
+                    statuses.append(bound_status)
+                    continue
+                if kind != "closed_by_merged_pr":
+                    statuses.append("pending" if kind == "unanswered" else "unresolved")
+                    continue
+                closers = list(fate.get("closing_prs") or [])
+                if len(closers) != 1:
+                    if len(closers) > 1:
+                        unbound["ambiguous_closing_prs"] += 1
+                    else:
+                        unbound["no_closing_pr_resolved"] += 1
+                    statuses.append("pending")
+                    continue
+                pr_target = closers[0]
+                candidate, reason = _implementing_run(db, pr_target)
+                run = candidate
+                if candidate is None and reason == "ambiguous_implementing_runs":
+                    # The runs disagree, so none is bound; the delivery's pooled labels still
+                    # judge the finding, and a regression among them must not be hidden.
+                    unbound[reason] += 1
+                    statuses.append(_delivery_status(db, _any_run_of(db, pr_target)))
+                    continue
+                if writing and candidate:
+                    record_finding_implementation(
+                        exp_id,
+                        issue,
+                        candidate,
+                        closed_by=pr_target,
+                        closure_source="github:closedByPullRequestsReferences",
+                        conn=db,
+                        # The caller's connection is the caller's transaction.
+                        commit=conn is None,
+                    )
+                    report["bindings_written"] += 1
                 if run is None:
-                    fate = reader(issue)
-                    if fate is None:
-                        report["unanswered"] += 1
-                        statuses.append("pending")
-                        continue
-                    kind = fate.get("fate")
-                    if kind == "open":
-                        statuses.append("pending")
-                        continue
-                    if kind == "not_planned":
-                        statuses.append(FINDING_NOT_UPHELD)
-                        continue
-                    if kind != "closed_by_merged_pr":
-                        statuses.append("pending" if kind == "unanswered" else "unresolved")
-                        continue
-                    closers = list(fate.get("closing_prs") or [])
-                    if len(closers) != 1:
-                        if len(closers) > 1:
-                            unbound["ambiguous_closing_prs"] += 1
-                        else:
-                            unbound["no_closing_pr_resolved"] += 1
-                        statuses.append("pending")
-                        continue
-                    pr_target = closers[0]
-                    candidate, reason = _implementing_run(db, pr_target)
-                    run = candidate
-                    if candidate is None and reason == "ambiguous_implementing_runs":
-                        # The runs disagree, so none is bound; the delivery's pooled labels still
-                        # judge the finding, and a regression among them must not be hidden.
-                        unbound[reason] += 1
-                        statuses.append(_delivery_status(db, _any_run_of(db, pr_target)))
-                        continue
-                    if writing and candidate:
-                        record_finding_implementation(
-                            exp_id,
-                            issue,
-                            candidate,
-                            closed_by=pr_target,
-                            closure_source="github:closedByPullRequestsReferences",
-                            conn=db,
-                            # The caller's connection is the caller's transaction.
-                            commit=conn is None,
-                        )
-                        report["bindings_written"] += 1
-                    if run is None:
-                        unbound[reason] += 1
-                        statuses.append("pending")
-                        continue
+                    unbound[reason] += 1
+                    statuses.append("pending")
+                    continue
                 statuses.append(_delivery_status(db, run))
             finding_counts.update(statuses)
             verdict = strict_arm_verdict(statuses, age_s=age_s)
@@ -2421,6 +2437,82 @@ def _selftest_body() -> None:
         },
     }
     assert issue_fate(late_link, slack_s=10)["fate"] == "closed_without_merged_pr"
+    not_planned_after_merge = {
+        "state": "CLOSED",
+        "stateReason": "NOT_PLANNED",
+        "closedAt": "2026-12-11T12:00:00Z",
+        "closedByPullRequestsReferences": {
+            "nodes": [{"number": 8, "merged": True, "mergedAt": "2026-12-10T11:59:00Z"}]
+        },
+    }
+    assert issue_fate(not_planned_after_merge, slack_s=10)["fate"] == "not_planned"
+
+    # A bound finding must still re-check issue fate before the horizon: reopening and closing as
+    # not planned turns a prior `durable` arm into `abandoned` rather than reusing the bound PR.
+    jconn = sqlite3.connect(":memory:")
+    jconn.executescript(feedback.SCHEMA)
+    ensure_schema(jconn)
+    jrid, jrident = record_research_round(
+        "stranske/Reopened", "audit", "2026-12-10", "scope", ["codex"], conn=jconn
+    )
+    jconn.execute(
+        "INSERT INTO runs (run_id,ts,target,task_type,agent,experiment_id) VALUES (?,?,?,?,?,?)",
+        ("audit-codex-1", 1000, "stranske/Reopened", "audit", "codex", jrid),
+    )
+    feedback._record_completion_event_in_conn(
+        jconn,
+        "audit-codex-1",
+        event_type="completion",
+        phase="artifact",
+        producer=ROUND_RESULT_PRODUCER,
+        status="pass",
+        payload={"artifact_refs": [{"artifact_id": "doc.md"}]},
+    )
+    record_finding_issue(jrid, "stranske/Reopened#1", arm="codex", identity=jrident, conn=jconn)
+    jconn.execute(
+        "INSERT INTO runs (run_id,ts,target,task_type,agent) VALUES (?,?,?,?,?)",
+        ("impl-reopened-1", 1010, "stranske/Reopened#101", "implement", "claude"),
+    )
+    jconn.execute(
+        "INSERT INTO outcomes (run_id,verifier_verdict,merged,durability) VALUES (?,?,?,?)",
+        ("impl-reopened-1", "PASS", 1, "durable"),
+    )
+    record_finding_implementation(
+        jrid,
+        "stranske/Reopened#1",
+        "impl-reopened-1",
+        closed_by="stranske/Reopened#101",
+        closure_source="github:closedByPullRequestsReferences",
+        conn=jconn,
+    )
+    jconn.commit()
+    bound_not_planned = judge_research_durability(
+        round_id=jrid,
+        apply=False,
+        fate_reader=lambda _issue: issue_fate(not_planned_after_merge, slack_s=10),
+        now=1000 + 86400,
+        conn=jconn,
+    )
+    assert bound_not_planned["verdicts"] == {FINDING_NOT_UPHELD: 1}, bound_not_planned
+    still_closed = {
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "closedAt": "2026-12-10T12:00:00Z",
+        "closedByPullRequestsReferences": {
+            "nodes": [{"number": 101, "merged": True, "mergedAt": "2026-12-10T11:59:00Z"}]
+        },
+    }
+    bound_still_durable = judge_research_durability(
+        round_id=jrid,
+        apply=False,
+        fate_reader=lambda _issue: issue_fate(
+            still_closed, slack_s=10, issue_repo="stranske/Reopened"
+        ),
+        now=1000 + 86400,
+        conn=jconn,
+    )
+    assert bound_still_durable["verdicts"] == {"durable": 1}, bound_still_durable
+    jconn.close()
 
     print(
         "research_subjects.py selftest: OK (canonical identity, active/cooldown gate, "
