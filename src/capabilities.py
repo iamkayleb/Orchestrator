@@ -3877,7 +3877,7 @@ def heartbeat(
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
     timestamp: int | None = None,
-    path: Path = REG,
+    path: Path | None = None,
     idempotency_key: str | None = None,
 ) -> bool:
     if event_type not in EVENT_FIELDS:
@@ -3897,8 +3897,9 @@ def heartbeat(
     ):
         raise ValueError(f"{event_type} heartbeat requires ref")
     ts = _now() if timestamp is None else timestamp
-    with _locked(path):
-        capabilities = _read_ledger_unlocked(path)["capabilities"]
+    ledger_path = REG if path is None else path
+    with _locked(ledger_path):
+        capabilities = _read_ledger_unlocked(ledger_path)["capabilities"]
         if capability_id not in capabilities:
             raise ValueError(f"unknown capability: {capability_id}")
         cap = capabilities[capability_id]
@@ -3923,7 +3924,7 @@ def heartbeat(
         if idempotency_key:
             event["idempotency_key"] = idempotency_key
         cap.setdefault("event_history", []).append(event)
-        _write_ledger_unlocked(path, capabilities)
+        _write_ledger_unlocked(ledger_path, capabilities)
         return True
 
 
@@ -3933,9 +3934,16 @@ def production_heartbeat(
     *,
     ref: str | None = None,
     metadata: dict[str, Any] | None = None,
+    require_env: bool = True,
 ) -> bool:
-    """Emit strict lifecycle evidence only inside the active orchestrator process."""
-    if os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
+    """Emit strict lifecycle evidence inside the active orchestrator process.
+
+    By default, requires ``ORCH_CAPABILITY_HEARTBEATS=1`` (set by ``orchestrate.sh`` for active
+    ticks) so ad-hoc and preview runs never write the live ledger. Confirmed live launch paths
+    that execute outside ``orchestrate.sh`` (such as ``campaign_trial.dispatch_range`` inside
+    opener-core's round) may pass ``require_env=False`` explicitly.
+    """
+    if require_env and os.environ.get("ORCH_CAPABILITY_HEARTBEATS") != "1":
         return False
     heartbeat(capability_id, event_type, ref=ref, metadata=metadata)
     return True
