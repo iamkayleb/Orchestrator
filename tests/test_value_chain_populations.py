@@ -978,7 +978,7 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
         seen.append((hook, capability))
         return lambda target, since: verdicts[target]
 
-    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader)
+    arms = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), reader, runs=[])
     chain = arms[cid]["situation_chain"]
     assert arms[cid]["usable"] == 4
     assert (chain["invocation_count"], chain["acted_on"]) == (4, 3)
@@ -990,7 +990,9 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
     def broken(hook, capability):
         raise OSError("closer outcome log unread")
 
-    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken)[cid]
+    unread = monitor._lane_arm_populations(NOW, capabilities.load(ledger_path), broken, runs=[])[
+        cid
+    ]
     assert unread["situation_chain"]["acted_on"] == 3
     assert unread["situation_chain"]["outcome"] is None
 
@@ -1031,7 +1033,9 @@ def test_lane_arm_rows_read_the_hooks_own_record(tmp_path):
 def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
     """ORCH_FRONTEND_VERIFY_START_BROWSER on (#1798) makes the tick's doctor record a
     frontend-verifier invocation every tick: a CDP endpoint kept up, not a verification at a
-    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it."""
+    UI-changing PR. The row's invocation is its lane arms only; the heartbeats print beside it.
+    And an arm only proves the brief ASKED for the check: usable needs frontend_verify.py's own run
+    record on the target's branch, so "instructed but never ran" breaks at usable."""
     import capabilities
 
     cid = "frontend-verifier"
@@ -1042,22 +1046,123 @@ def test_frontend_row_never_counts_the_tick_doctors_heartbeat(tmp_path):
         {"timestamp": IN + n, "type": "invocation", "ref": f"tick:{n}", "metadata": {}}
         for n in range(40)
     ]
-    ledger[cid]["event_history"] = [*doctor, _arm("o/r#1", "invoke", "closer:repair", IN)]
+    ledger[cid]["event_history"] = [
+        *doctor,
+        _arm("o/r#1", "invoke", "closer:repair", IN),
+        _arm("o/r#2", "invoke", "closer:repair", IN),
+    ]
     capabilities.save(ledger, ledger_path)
-    arms = monitor._lane_arm_populations(
-        NOW, capabilities.load(ledger_path), lambda hook, c: (lambda target, since: None)
-    )
-    populations = {cid: {"demand": 3, **arms[cid]}}
-    row = next(
-        r
-        for r in monitor.report(
+
+    def row_for(runs):
+        arms = monitor._lane_arm_populations(
+            NOW,
+            capabilities.load(ledger_path),
+            lambda hook, c: (lambda target, since: target == "o/r#1"),
+            runs=runs,
+        )
+        populations = {cid: {"demand": 3, **arms[cid]}}
+        report = monitor.report(
             now=NOW, path=ledger_path, inputs={"edges": [], "populations": populations}
-        )["rows"]
-        if r["capability"] == cid
+        )
+        return next(r for r in report["rows"] if r["capability"] == cid)
+
+    never_ran = row_for([])
+    assert never_ran["invocation_count"] == 2  # the arms, never the 40 heartbeats
+    # the 40 heartbeats and the 2 invoke arms, printed beside the row, never counted in it
+    assert "ledger invocations on all surfaces 42" in never_ran["scope_note"]
+    assert (never_ran["usable"], never_ran["first_break"]) == (0, "unusable")
+
+    runs = [
+        {"repo": "o/r", "branch": "closer-r1/issue-1", "ts": IN + 5, "ok": False},
+        {"repo": "o/r", "branch": "codex/issue-2", "ts": IN - 5, "ok": True},  # before its arm
+        {"repo": "o/other", "branch": "codex/issue-2", "ts": IN + 5, "ok": True},  # other repo
+        {"repo": None, "branch": None, "ts": IN + 5, "ok": True},  # the doctor names no checkout
+    ]
+    ran = row_for(runs)
+    assert (ran["usable"], ran["acted_on"], ran["outcome_success"]) == (1, 1, 1)
+    assert ran["first_break"] == "works"
+    # An unreadable run record is unmeasured from usable on, never zero.
+    unread = row_for(None)
+    assert unread["usable"] is None and unread["acted_on"] is None
+
+
+def test_frontend_runs_reader_tells_none_written_from_unreadable(tmp_path):
+    assert monitor._frontend_runs(tmp_path / "absent.jsonl") == []
+    path = tmp_path / "runs.jsonl"
+    path.write_text('{"repo": "o/r", "branch": "a/issue-1", "ts": 1}\nnot json\n')
+    assert monitor._frontend_runs(path) == [{"repo": "o/r", "branch": "a/issue-1", "ts": 1}]
+    assert monitor._frontend_runs(tmp_path) is None  # a directory: unreadable
+    with path.open("ab") as log:
+        log.write(b"\xff\n")
+    assert monitor._frontend_runs(path) is None
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ("codex/issue-7", True),
+        ("orch/issue-7", True),
+        ("closer-r2/issue-7", True),
+        ("codex/issue-7-retry", True),
+        ("issue-7", False),
+        ("archive/topic/issue-7", False),
+        ("archive/issue-7", False),
+        ("codex/issue-7-retry/notes", False),
+    ],
+)
+def test_frontend_checkout_evidence_requires_a_lane_branch(branch, expected):
+    runs = [{"repo": "o/r", "branch": branch, "ts": IN}]
+    assert monitor._verified("o/r#7", IN, runs) is expected
+
+
+def test_frontend_verify_records_each_run_with_its_checkout(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    import frontend_verify
+
+    def init(repo, branch, remote):
+        repo.mkdir()
+        for args in (
+            ["init", "-q", "-b", branch],
+            ["remote", "add", "origin", remote],
+            [
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ):
+            # the fixture scrubs inherited GIT_DIR & co. too, or it would set up the wrong repo
+            subprocess.run(
+                ["git", "-C", str(repo), *args], check=True, env=frontend_verify.git_env()
+            )
+
+    repo = tmp_path / "checkout"
+    init(repo, "codex/issue-7", "https://github.com/o/r.git")
+    other = tmp_path / "other"
+    init(other, "codex/issue-9", "https://github.com/o/elsewhere.git")
+    # An inherited GIT_DIR pointing at another checkout must not take over the record.
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    path = tmp_path / "state" / "runs.jsonl"
+    rec = frontend_verify.record_run({"ok": True, "url": "http://x/"}, cwd=str(repo), path=path)
+    assert rec is not None
+    assert (rec["repo"], rec["branch"], rec["ok"]) == ("o/r", "codex/issue-7", True)
+    assert len(rec["head"]) == 40
+    assert monitor._verified("o/r#7", rec["ts"], monitor._frontend_runs(path))
+    # An early failure (no helper) has no url in its verdict: the requested URL is recorded.
+    early = frontend_verify.record_run(
+        {"ok": False, "error": "no helper"}, cwd=str(repo), path=path, url="http://asked/"
     )
-    assert (row["invocation_count"], row["acted_on"]) == (1, 1)
-    # the 40 heartbeats and the invoke arm, printed beside the row, never counted in it
-    assert "ledger invocations on all surfaces 41" in row["scope_note"]
+    assert early is not None and early["url"] == "http://asked/"
+    # Recording never raises: an unwritable target returns None and says so on stderr.
+    capsys.readouterr()
+    assert frontend_verify.record_run({}, cwd=str(repo), path=tmp_path) is None
+    assert "run not recorded" in capsys.readouterr().err
 
 
 def test_generic_row_counts_lane_hook_invoke_arms(tmp_path):
