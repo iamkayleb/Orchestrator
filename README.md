@@ -160,6 +160,9 @@ tick from a scheduled GitHub Action on a fresh Linux runner, with two settings a
 - `ORCH_SUPPORTED_REPOS=owner/a,owner/b` replaces `backlog.SUPPORTED_REPOS` (every reader follows);
 - `ORCH_SEATS=claude,gemini` sheds every agent that instance has no seat for, in the capacity
   snapshot, so the router never labels work for an agent that cannot run there.
+- `ORCH_RESERVE_AGENTS=none` (or a list) replaces the first owner's reserve (Claude is kept for
+  high-leverage or last-resort work). With no usage poll a reserve is never measured as having
+  room, so on such a runner a reserved seat is chosen only when every other seat is shed.
 
 `HANDOFF_DIR`, `ORCH_STATE_DIR` and `ORCH_LOCAL_RUNTIME` point at the runner's temp directory. On
 such a machine every held seat reads "ok until 429" (there is no usage poll), and a plain

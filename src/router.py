@@ -72,6 +72,30 @@ KEEPALIVE_AGENTS = {"cursor", "codex", "claude", "gemini"}
 # keepalive agent has capacity (owner directive 2026-06-14). To force Claude off entirely when the week
 # is tight, shed it: touch ~/.codex/handoff/capacity-shed/claude.
 RESERVE_AGENTS = {"claude"}
+# ANOTHER INSTANCE DECIDES ITS OWN RESERVE (2026-12-23). The reserve above is the first owner's
+# directive about their Claude week. A second instance names its own with
+# `ORCH_RESERVE_AGENTS=claude,codex`, or `none` for no reserve at all; every reader of the name
+# follows, because it is replaced at import. Unset keeps the set above. An unknown agent stops the
+# import: a misspelt reserve that silently reserved nothing would spend the seat it meant to save.
+RESERVE_AGENTS_ENV = "ORCH_RESERVE_AGENTS"
+
+
+def reserve_from_env(value: str | None, default: set[str]) -> set[str]:
+    """The reserve `ORCH_RESERVE_AGENTS` names (`none` = empty), else `default`."""
+    if value is None or not value.strip():
+        return set(default)
+    if value.strip().lower() == "none":
+        return set()
+    agents = {part.strip().lower() for part in value.split(",") if part.strip()}
+    unknown = agents - KEEPALIVE_AGENTS
+    if unknown:
+        raise ValueError(
+            f"{RESERVE_AGENTS_ENV} names agents with no remote lane: {sorted(unknown)}"
+        )
+    return agents
+
+
+RESERVE_AGENTS = reserve_from_env(os.environ.get(RESERVE_AGENTS_ENV), RESERVE_AGENTS)
 # Agents held OUT of routine auto-selection and kept purely as BACKUP capacity: a BACKUP agent is
 # NEVER auto-selected and is reachable only on EXPLICIT demand (`select_agent(..., only={...})` or a
 # manual dispatcher call). EMPTY since 2026-11-11 (owner): aider was removed from the fleet (it had

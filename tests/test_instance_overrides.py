@@ -105,3 +105,38 @@ def test_build_applies_seats_after_pacing(monkeypatch):
     assert all(
         state == "shed" for name, state in states.items() if name not in {"claude", "gemini"}
     )
+
+
+def test_reserve_unset_keeps_the_default():
+    import router
+
+    assert router.reserve_from_env(None, {"claude"}) == {"claude"}
+    assert router.reserve_from_env(" ", {"claude"}) == {"claude"}
+
+
+def test_reserve_none_reserves_nothing_and_a_list_replaces_it():
+    import router
+
+    assert router.reserve_from_env("none", {"claude"}) == set()
+    assert router.reserve_from_env("Codex, claude", {"claude"}) == {"codex", "claude"}
+
+
+def test_reserve_refuses_an_agent_with_no_remote_lane():
+    import router
+
+    with pytest.raises(ValueError, match="no remote lane"):
+        router.reserve_from_env("claude,cluade", {"claude"})
+
+
+def test_reserve_override_reaches_the_name_every_reader_uses():
+    """`roles`, review routing and the weights export read `router.RESERVE_AGENTS`."""
+    env = {**os.environ, "ORCH_RESERVE_AGENTS": "none"}
+    out = subprocess.run(
+        [sys.executable, "-c", "import router; print(sorted(router.RESERVE_AGENTS))"],
+        cwd=SRC,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip().splitlines()[-1] == "[]"
