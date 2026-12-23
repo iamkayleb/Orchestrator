@@ -65,6 +65,28 @@ SUPPORTED_REPOS = [
 # 2026-11-24 (owner decision): closer-core takes its PRs only from this list, so Template#1082
 # (a cursor/issue branch) sat open from 2026-10-26 with no lane naming it.
 
+# ANOTHER INSTANCE WATCHES ITS OWN REPOSITORIES (2026-12-23). The list above is this instance's;
+# a second instance (another owner's fork, run from a scheduled Action) names its own with
+# `ORCH_SUPPORTED_REPOS=owner/a,owner/b`, and every reader of `SUPPORTED_REPOS` follows, because
+# the override replaces the name at import rather than adding a second list beside it. Unset or
+# blank keeps the list above. A malformed entry stops the import: a typo that silently dropped a
+# repository would read as "that repository has no work".
+SUPPORTED_REPOS_ENV = "ORCH_SUPPORTED_REPOS"
+
+
+def repos_from_env(value: str | None, default: list[str]) -> list[str]:
+    """The repository list `ORCH_SUPPORTED_REPOS` names, else `default`."""
+    if value is None or not value.strip():
+        return list(default)
+    repos = [part.strip() for part in value.split(",") if part.strip()]
+    bad = [r for r in repos if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r)]
+    if bad:
+        raise ValueError(f"{SUPPORTED_REPOS_ENV} entries must be owner/repo: {bad}")
+    return repos
+
+
+SUPPORTED_REPOS = repos_from_env(os.environ.get(SUPPORTED_REPOS_ENV), SUPPORTED_REPOS)
+
 READY_LABELS = {"status: ready", "status:ready", "agent-ready"}
 # label (lowercased) -> task_type; absent => "implement"
 MECHANICAL_LABELS = {

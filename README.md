@@ -152,6 +152,20 @@ it is open or answered, so each revisit question names its window
 (`switch_review.revisit_window_start`): an answered decision is asked again in the next window
 rather than deduplicated forever.
 
+### A second instance (another owner, no Mac)
+
+The topology above is the first owner's machine. Another instance can run the dispatch half of the
+tick from a scheduled GitHub Action on a fresh Linux runner, with two settings and no code change:
+
+- `ORCH_SUPPORTED_REPOS=owner/a,owner/b` replaces `backlog.SUPPORTED_REPOS` (every reader follows);
+- `ORCH_SEATS=claude,gemini` sheds every agent that instance has no seat for, in the capacity
+  snapshot, so the router never labels work for an agent that cannot run there.
+
+`HANDOFF_DIR`, `ORCH_STATE_DIR` and `ORCH_LOCAL_RUNTIME` point at the runner's temp directory. On
+such a machine every held seat reads "ok until 429" (there is no usage poll), and a plain
+`tick.py` run is SHADOW: it reads each target's labels live and reports what it would delegate. Both
+settings unset change nothing here. Tests: `tests/test_instance_overrides.py`.
+
 ## Important functionality (what actually runs, grouped by job)
 
 Local `dispatcher.py delegate --review-loop` adds an independent review after the

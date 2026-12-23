@@ -1451,6 +1451,33 @@ def experiment_pacing(snapshot: dict) -> dict[str, str]:
     return result
 
 
+# ANOTHER INSTANCE HOLDS OTHER SEATS (2026-12-23). On a machine with no usage data every seat
+# reads "ok until 429", which is right for a seat the owner HAS and wrong for one they do not: a
+# second instance with only Claude and Gemini would otherwise route work to codex or cursor, whose
+# labels start runs that can never authenticate. `ORCH_SEATS=claude,gemini` names the seats this
+# instance holds; every other agent is shed with that reason, after pacing, so nothing re-opens it.
+# Unset or blank changes nothing. Shed, not removed: a seat missing from the snapshot reads as
+# "unknown", which is a different answer from "this instance has no such seat".
+SEATS_ENV = "ORCH_SEATS"
+
+
+def apply_seats(agents: dict, value: str | None) -> list[str]:
+    """Shed every agent not named in `ORCH_SEATS`; returns the names it shed."""
+    if value is None or not value.strip():
+        return []
+    seats = {part.strip().lower() for part in value.split(",") if part.strip()}
+    unknown = seats - set(AGENTS)
+    if unknown:
+        raise ValueError(f"{SEATS_ENV} names agents this tool does not know: {sorted(unknown)}")
+    shed = []
+    for agent, row in agents.items():
+        if agent.lower() not in seats:
+            row["state"] = "shed"
+            row["reason"] = f"no seat on this instance ({SEATS_ENV}={value.strip()})"
+            shed.append(agent)
+    return shed
+
+
 def build(ccusage_block=None, *, record_pacing: bool = False) -> dict:
     # Infrastructure capability: exercised once per tick as a PHASE, never selected for a task, so
     # it records use here rather than through a routing matcher. Inert outside an active tick.
@@ -1488,6 +1515,7 @@ def build(ccusage_block=None, *, record_pacing: bool = False) -> dict:
     pacing_fyi = pacing_usage.integrate(
         agents, now=now, handoff=HANDOFF, record=record_pacing, usage_data=usage_data
     )
+    apply_seats(agents, os.environ.get(SEATS_ENV))
     proj = (ccusage_block or {}).get("projection") or {}
     base = {
         "pacing_fyi": pacing_fyi,
