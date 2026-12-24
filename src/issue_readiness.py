@@ -58,7 +58,36 @@ from typing import Any
 
 import backlog
 
-VERDICTS = ("auto_ready", "owner_review", "needs_specification", "not_opener_work")
+VERDICTS = (
+    "auto_ready",
+    "owner_review",
+    "needs_specification",
+    "not_opener_work",
+    "waiting_on_dependency",
+)
+
+# DEPENDENCIES (2026-12-24). An issue that names its prerequisite ("Depends on #26", "Blocked by
+# #4 and #5") is not ready while any of them is open, however actionable it is: released early, two
+# agents edit the same lines and the later PR conflicts (a second instance's #33 against #26 that
+# day). Before this, only a person who remembered could hold such an issue back, which is the queue
+# this module exists to remove. The open set is the repo's own open-issue listing, already fetched,
+# so this costs no API call. FAIL-CLOSED: a listing that may be truncated cannot prove a dependency
+# closed, so the issue waits. Same-repository `#N` only; a pull request number reads as closed,
+# because the listing holds issues.
+DEPENDS_ON = re.compile(
+    r"\b(?:depends on|blocked by)\s+((?:#\d+(?:\s*(?:,|and|&)\s*)?)+)", re.IGNORECASE
+)
+
+
+def dependencies(body: str | None) -> list[int]:
+    """Issue numbers the body says it waits for, in order, without repeats."""
+    found: list[int] = []
+    for match in DEPENDS_ON.finditer(body or ""):
+        for num in re.findall(r"#(\d+)", match.group(1)):
+            if int(num) not in found:
+                found.append(int(num))
+    return found
+
 
 # Writing labels to GitHub is a real change; default OFF like every other ORCH_* apply path.
 APPLY_ENABLED = os.environ.get("ORCH_ISSUE_AUTOREADY", "").strip() == "1"
@@ -164,8 +193,12 @@ def _capability_heartbeat(event_type: str = "invocation", *, target: str | None 
         pass
 
 
-def classify_issue(issue: dict) -> dict:
-    """One issue -> {verdict, reason, task_type, actionable, risky}. Never raises on odd input."""
+def classify_issue(issue: dict, open_numbers: set[int] | None = None) -> dict:
+    """One issue -> {verdict, reason, task_type, actionable, risky}. Never raises on odd input.
+
+    `open_numbers` is the set of issue numbers open in the issue's repository, or None when that is
+    not known; with None, an issue that names a dependency waits (fail-closed).
+    """
     _capability_heartbeat(
         target=issue.get("target") or issue.get("html_url") or issue.get("number")
     )
@@ -195,6 +228,16 @@ def classify_issue(issue: dict) -> dict:
         return out("not_opener_work", kind)
     if labels & CONTAINER_LABELS or CONTAINER_TITLE.search(title):
         return out("not_opener_work", "tracker container")
+    deps = [n for n in dependencies(body) if n != issue.get("number")]
+    if deps:
+        if open_numbers is None:
+            return out("waiting_on_dependency", "names a dependency whose state is unknown")
+        still_open = [n for n in deps if n in open_numbers]
+        if still_open:
+            return out(
+                "waiting_on_dependency",
+                "waits on open " + ", ".join(f"#{n}" for n in still_open),
+            )
     # A PARENT epic is routable work: the epic lane decomposes it. Previously excluded as a
     # container, which is why all 5 fleet parents were decomposed by hand out of the owner's
     # the weekly budget. A CHILD (`[Epic #NNN]`) falls through to ordinary handling below.
@@ -212,9 +255,19 @@ def assess(issues: list[dict]) -> dict:
     rows: list = []
     counts = {v: 0 for v in VERDICTS}
     reasons: dict[str, Any] = {}
+    # The open set per repository is the listing itself; a listing that may be truncated is not
+    # proof that a dependency closed, so that repository's set is unknown (None).
+    open_by_repo: dict[str, set[int] | None] = {}
     for issue in issues:
-        verdict = classify_issue(issue)
+        key = (issue.get("repository") or {}).get("name") or issue.get("repo") or "?"
+        known = open_by_repo.setdefault(key, set())
+        if known is None or issue.get("_listing_complete") is False:
+            open_by_repo[key] = None
+        elif isinstance(issue.get("number"), int):
+            known.add(issue["number"])
+    for issue in issues:
         repo = (issue.get("repository") or {}).get("name") or issue.get("repo") or "?"
+        verdict = classify_issue(issue, open_by_repo.get(repo))
         row = dict(verdict)
         row["target"] = f"{repo}#{issue.get('number')}"
         row["title"] = str(issue.get("title") or "")[:100]
@@ -304,8 +357,10 @@ def fetch_open_issues(limit: int = 200) -> list[dict]:
         )
         if rows is None:
             continue
+        complete = len(rows) < limit  # a full page may have more behind it
         for row in rows:
             row["repository"] = {"name": name}
+            row["_listing_complete"] = complete
             out.append(row)
     return out
 
@@ -345,6 +400,18 @@ def load_input_issues(path: Path) -> list[dict]:
     return raw
 
 
+def full_repo(repo: str) -> str:
+    """`owner/name` for a short repo name, from `backlog.SUPPORTED_REPOS`.
+
+    Rows carry the short name. The owner used to be written in as `stranske/`, so a second instance
+    (`ORCH_SUPPORTED_REPOS=someone/app`) read and labelled a repository that is not its own.
+    """
+    for full in backlog.SUPPORTED_REPOS:
+        if full.split("/")[-1].lower() == repo.lower():
+            return full
+    return f"stranske/{repo}"
+
+
 def repo_ready_label(repo: str, _cache: dict[str, str | None] = {}) -> str | None:
     """The ready label AS THAT REPO SPELLS IT, or None if it has none.
 
@@ -357,7 +424,7 @@ def repo_ready_label(repo: str, _cache: dict[str, str | None] = {}) -> str | Non
     if repo in _cache:
         return _cache[repo]
     proc = subprocess.run(
-        ["gh", "label", "list", "--repo", f"stranske/{repo}", "--limit", "200", "--json", "name"],
+        ["gh", "label", "list", "--repo", full_repo(repo), "--limit", "200", "--json", "name"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -397,7 +464,7 @@ def apply_ready(rows: list[dict], *, dry_run: bool = True) -> dict:
                 )
                 continue
             proc = subprocess.run(
-                ["gh", "issue", "edit", num, "--repo", f"stranske/{repo}", "--add-label", label],
+                ["gh", "issue", "edit", num, "--repo", full_repo(repo), "--add-label", label],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -605,7 +672,7 @@ def reconcile_durable(rows: list[dict], *, dry_run: bool = True) -> dict:
                 "edit",
                 num,
                 "--repo",
-                f"stranske/{repo}",
+                full_repo(repo),
                 "--add-label",
                 DURABLE_LABEL,
             ],
@@ -709,7 +776,7 @@ def apply_task_labels(rows: list[dict], *, dry_run: bool = True) -> dict:
             applied.append(row["target"])
             continue
         proc = subprocess.run(
-            ["gh", "issue", "edit", num, "--repo", f"stranske/{repo}", "--add-label", label],
+            ["gh", "issue", "edit", num, "--repo", full_repo(repo), "--add-label", label],
             capture_output=True,
             text=True,
             timeout=120,
@@ -722,18 +789,18 @@ def apply_task_labels(rows: list[dict], *, dry_run: bool = True) -> dict:
                     "create",
                     label,
                     "--repo",
-                    f"stranske/{repo}",
+                    full_repo(repo),
                     "--color",
                     "5319e7",
                     "--description",
-                    "Structural/mechanical change; routes to the " "Orchestrator codemod lane",
+                    "Structural/mechanical change; routes to the Orchestrator codemod lane",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
             if mk.returncode == 0:
-                created.append(f"stranske/{repo}:{label}")
+                created.append(f"{full_repo(repo)}:{label}")
                 proc = subprocess.run(
                     [
                         "gh",
@@ -741,7 +808,7 @@ def apply_task_labels(rows: list[dict], *, dry_run: bool = True) -> dict:
                         "edit",
                         num,
                         "--repo",
-                        f"stranske/{repo}",
+                        full_repo(repo),
                         "--add-label",
                         label,
                     ],
@@ -795,6 +862,8 @@ def format_report(rep: dict) -> str:
         f"{OWNER_QUESTION_EXPIRY_DAYS:.0f}d",
         f"  needs_specification {c['needs_specification']:>3}   -> triage drafts AC, re-run next tick",
         f"  not_opener_work     {c['not_opener_work']:>3}   -> excluded (counted below, not dropped)",
+        f"  waiting_on_dependency {c['waiting_on_dependency']:>1}   -> released when its "
+        "dependencies close",
         "",
     ]
     att = rep.get("attention") or {}
@@ -931,6 +1000,7 @@ def _selftest() -> None:
         "owner_review": 1,
         "needs_specification": 1,
         "not_opener_work": 1,
+        "waiting_on_dependency": 0,
     }, rep["counts"]
     assert sum(rep["reasons"].values()) == 4, rep["reasons"]
     text = format_report(rep)
@@ -987,9 +1057,9 @@ def _selftest() -> None:
             and refusal_exit == 2
             and stderr.getvalue().strip() == "refusing --input with label-writing mode"
         )
-        assert (
-            cli_contract
-        ), "CLI fixture input used GitHub, changed classification, or allowed label writes"
+        assert cli_contract, (
+            "CLI fixture input used GitHub, changed classification, or allowed label writes"
+        )
 
     # Dry run must never write.
     res = apply_ready(rep["rows"], dry_run=True)
@@ -1038,15 +1108,15 @@ def _selftest() -> None:
         RISK_SUBS_SAVED = tuple(RISK_SUBSTRINGS)
         globals()["RISK_SUBSTRINGS"] = ()  # remove BOTH defences
         now_broken = classify_issue(dict(ac, labels=[{"name": "risk:major"}]))
-        assert (
-            now_broken["verdict"] == "auto_ready"
-        ), "break did not change behaviour — test is vacuous"
+        assert now_broken["verdict"] == "auto_ready", (
+            "break did not change behaviour — test is vacuous"
+        )
         globals()["RISK_SUBSTRINGS"] = RISK_SUBS_SAVED
     finally:
         RISK_LABELS = saved
-    assert (
-        classify_issue(dict(ac, labels=[{"name": "risk:major"}]))["verdict"] == "owner_review"
-    ), "revert did not restore the risk gate"
+    assert classify_issue(dict(ac, labels=[{"name": "risk:major"}]))["verdict"] == "owner_review", (
+        "revert did not restore the risk gate"
+    )
 
     # ---- durable-issue census -------------------------------------------------------------
     def _iss(repo, num, title, labels=(), author="app/github-actions", body="x"):
@@ -1141,9 +1211,9 @@ def _selftest() -> None:
         _iss("c", 3, "LangSmith fleet coverage", author="stranske"),
     ]
     srec, seeds = title_recurrence(sib), labelled_titles(sib)
-    assert durability_of(sib[1], srec, seeds)["basis"].startswith(
-        "same title labelled"
-    ), durability_of(sib[1], srec, seeds)
+    assert durability_of(sib[1], srec, seeds)["basis"].startswith("same title labelled"), (
+        durability_of(sib[1], srec, seeds)
+    )
     # ...and with NO seed it must stay counted (propagation cannot invent itself).
     assert not durability_of(sib[1], srec, set())["durable"]
     # Propagation seeds ONLY from explicit labels, so it cannot cascade off an inference.
@@ -1191,9 +1261,9 @@ def _selftest() -> None:
         assert stolen == "refactor", "break did not change behaviour — test is vacuous"
     finally:
         backlog.classify = _saved_classify
-    assert (
-        task_label_for(dict(camp, labels=[{"name": "testing"}])) is None
-    ), "revert did not restore the guard"
+    assert task_label_for(dict(camp, labels=[{"name": "testing"}])) is None, (
+        "revert did not restore the guard"
+    )
 
     # DELIBERATE BREAK -> REVERT: drop the bot-author guard and the human issue gets hidden.
     global BOT_AUTHOR
@@ -1205,6 +1275,51 @@ def _selftest() -> None:
     finally:
         BOT_AUTHOR = saved_bot_author
     assert not durability_of(human, hrec)["durable"], "revert did not restore the author guard"
+
+    # DEPENDENCIES: an issue naming an open prerequisite waits; once it closes, it is ready.
+    dep_body = "**Depends on #26 (settings screen)**. Start after it merges.\n## Tasks\n- [ ] x"
+    dep = {"number": 28, "title": "Add a person", "labels": [], "body": dep_body}
+    assert dependencies("Blocked by #4 and #5, #4") == [4, 5], dependencies("Blocked by #4 and #5")
+    assert dependencies("see #9 for context") == [], "a bare mention is not a dependency"
+    waiting = classify_issue(dep, {26, 28})
+    assert waiting["verdict"] == "waiting_on_dependency", waiting
+    assert waiting["reason"] == "waits on open #26", waiting
+    assert classify_issue(dep, {28})["verdict"] == "auto_ready", "closed dependency must release"
+    unknown = classify_issue(dep)
+    assert unknown["verdict"] == "waiting_on_dependency", "unknown state must hold (fail-closed)"
+    # The listing is the open set, and a possibly truncated one proves nothing.
+    blocker = {"number": 26, "title": "Settings screen", "labels": [], "body": "## Tasks\n- [ ] y"}
+    rows = {
+        r["target"]: r["verdict"]
+        for r in assess(
+            [dict(dep, repository={"name": "app"}), dict(blocker, repository={"name": "app"})]
+        )["rows"]
+    }
+    assert rows == {"app#28": "waiting_on_dependency", "app#26": "auto_ready"}, rows
+    alone = assess([dict(dep, repository={"name": "app"})])["rows"][0]["verdict"]
+    assert alone == "auto_ready", "dependency absent from the open listing has closed"
+    cut = assess([dict(dep, repository={"name": "app"}, _listing_complete=False)])
+    assert cut["rows"][0]["verdict"] == "waiting_on_dependency", "truncated listing must hold"
+    # DELIBERATE BREAK -> REVERT: a pattern that never matches releases the issue early.
+    global DEPENDS_ON
+    saved_depends = DEPENDS_ON
+    try:
+        DEPENDS_ON = re.compile(r"(?!x)x")
+        assert classify_issue(dep, {26})["verdict"] == "auto_ready", (
+            "break did not change behaviour"
+        )
+    finally:
+        DEPENDS_ON = saved_depends
+    assert classify_issue(dep, {26})["verdict"] == "waiting_on_dependency", "revert did not restore"
+
+    # OWNER: rows carry the short name; the owner comes from SUPPORTED_REPOS, never a constant.
+    saved_repos = list(backlog.SUPPORTED_REPOS)
+    try:
+        backlog.SUPPORTED_REPOS[:] = ["someone/app"]
+        assert full_repo("app") == "someone/app", full_repo("app")
+        assert full_repo("other") == "stranske/other"
+    finally:
+        backlog.SUPPORTED_REPOS[:] = saved_repos
 
     print(
         "issue_readiness.py selftest: OK (fail-closed risk w/ break->revert, thin issues go to "
@@ -1273,8 +1388,7 @@ def main(argv: list[str]) -> int:
             print(f"  {len(gaps)} issue(s) would re-route once labelled\n")
             for g in gaps:
                 print(
-                    f"  {g['target']:<34} +{g['label']:<10} "
-                    f"{g['routes_from']} -> {g['routes_to']}"
+                    f"  {g['target']:<34} +{g['label']:<10} {g['routes_from']} -> {g['routes_to']}"
                 )
                 print(f"       {g['title']}")
         return 0

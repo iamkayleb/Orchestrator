@@ -41,7 +41,7 @@ def test_github_read_helpers_are_hermetic_and_surface_failures(monkeypatch):
 
     assert readiness._gh_json(["issue", "list"]) == []
     rows = readiness.fetch_open_issues(limit=3)
-    assert rows == [{"number": 7, "repository": {"name": "One"}}]
+    assert rows == [{"number": 7, "repository": {"name": "One"}, "_listing_complete": True}]
     listings = [argv for argv, _ in calls if "--repo" in argv]
     assert sorted(argv[argv.index("--repo") + 1] for argv in listings) == [
         "stranske/One",
@@ -79,8 +79,9 @@ def test_readiness_writers_report_each_result_without_network(monkeypatch, tmp_p
         sys.modules,
         "feedback",
         types.SimpleNamespace(
-            record_owner_question=lambda *args, **kwargs: feedback_calls.append((args, kwargs))
-            or {"deduped": False}
+            record_owner_question=lambda *args, **kwargs: (
+                feedback_calls.append((args, kwargs)) or {"deduped": False}
+            )
         ),
     )
     monkeypatch.setattr(readiness, "repo_ready_label", lambda _: "status: ready")
