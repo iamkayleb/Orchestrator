@@ -64,3 +64,16 @@ def test_full_repo_uses_the_instance_repository_list(monkeypatch):
     monkeypatch.setattr(ir.backlog, "SUPPORTED_REPOS", ["iamkayleb/splitwise"])
     assert ir.full_repo("splitwise") == "iamkayleb/splitwise"
     assert ir.full_repo("Splitwise") == "iamkayleb/splitwise"
+
+
+def test_both_ready_spellings_prefer_the_canonical_label(monkeypatch):
+    import json
+    import subprocess
+
+    class Done:
+        returncode = 0
+        stdout = json.dumps([{"name": "status:ready"}, {"name": "status: ready"}])
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Done())
+    for _ in range(5):
+        assert ir.repo_ready_label("app", {}) == "status: ready"
