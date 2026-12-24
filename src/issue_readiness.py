@@ -435,14 +435,16 @@ def repo_ready_label(repo: str, _cache: dict[str, str | None] = {}) -> str | Non
             existing = {row.get("name", "") for row in json.loads(proc.stdout or "[]")}
         except json.JSONDecodeError:
             existing = set()
-    match = next(
-        (
-            name
-            for name in existing
-            if name.strip().lower() in {r.lower() for r in backlog.READY_LABELS}
-        ),
-        None,
+    # A repo can hold BOTH spellings (one may belong to another lane, e.g. a Codex belt's
+    # `status:ready`), and `existing` is a set, so a bare first match was a coin toss: on
+    # 2026-12-24 a second instance released #29 under the other lane's label. Prefer READY_LABEL,
+    # then the rest in sorted order, so the choice is deterministic.
+    candidates = sorted(
+        name
+        for name in existing
+        if name.strip().lower() in {r.lower() for r in backlog.READY_LABELS}
     )
+    match = READY_LABEL if READY_LABEL in candidates else (candidates[0] if candidates else None)
     _cache[repo] = match
     return match
 
@@ -1311,6 +1313,19 @@ def _selftest() -> None:
     finally:
         DEPENDS_ON = saved_depends
     assert classify_issue(dep, {26})["verdict"] == "waiting_on_dependency", "revert did not restore"
+
+    # READY LABEL: with both spellings present, the canonical one wins, every time.
+    import unittest.mock as _mock
+
+    both = _mock.Mock(
+        returncode=0, stdout=json.dumps([{"name": "status:ready"}, {"name": READY_LABEL}])
+    )
+    with _mock.patch.object(subprocess, "run", return_value=both):
+        for _ in range(5):
+            assert repo_ready_label("bothspell", {}) == READY_LABEL
+    tight = _mock.Mock(returncode=0, stdout=json.dumps([{"name": "status:ready"}]))
+    with _mock.patch.object(subprocess, "run", return_value=tight):
+        assert repo_ready_label("tightonly", {}) == "status:ready"
 
     # OWNER: rows carry the short name; the owner comes from SUPPORTED_REPOS, never a constant.
     saved_repos = list(backlog.SUPPORTED_REPOS)
